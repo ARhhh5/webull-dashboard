@@ -83,26 +83,51 @@ class WebullTabsTest(unittest.TestCase):
         rows, day, summary = webull_data._mock()
         positions, metrics = webull_data.compute_snapshot(rows, day, summary)
         t0 = datetime(2026, 12, 9, 6, 0, tzinfo=timezone.utc)
+        pos2 = positions.copy()
+        pos2.loc[pos2["Symbol"] == "NVDA", "Last Price"] += 10.0
+        pos2["Market Value"] = pos2["Quantity"] * pos2["Last Price"]
         db_manager.save_webull_data({**metrics, "account_id": "ACC-1"},
                                     positions.rename(columns=webull_data.POSITION_DB),
                                     pd.DataFrame(columns=db_manager.WEBULL_ORDER_FIELDS),
                                     synced_at=t0)
         db_manager.save_webull_data({**metrics, "account_id": "ACC-1", "total_value": metrics["total_value"] + 100.0},
-                                    positions.rename(columns=webull_data.POSITION_DB),
+                                    pos2.rename(columns=webull_data.POSITION_DB),
                                     pd.DataFrame(columns=db_manager.WEBULL_ORDER_FIELDS),
-                                    synced_at=t0 + timedelta(hours=1))
-        db_manager.log_sync_failure("2FA timeout", account_id="ACC-1", synced_at=t0 + timedelta(hours=2))
+                                    synced_at=t0 + timedelta(days=5))
+        db_manager.log_sync_failure("2FA timeout", account_id="ACC-1", synced_at=t0 + timedelta(days=5, hours=1))
 
         app = self.render()
         sync_tab = app.tabs[4]
         self.assertEqual([m.label for m in sync_tab.metric],
-                         ["Recorded Syncs", "Latest Sync", "Change vs Previous Sync"])
+                         ["Recorded Syncs", "Latest Sync", "Change vs Previous Sync",
+                          "Total Value", "Market Value", "Cash", "Open PnL"])
         self.assertEqual(sync_tab.metric[0].value, "3")
         self.assertEqual(sync_tab.metric[2].value, "+$100.00")
-        log_table = sync_tab.dataframe[0].value
+        cmp_table = sync_tab.dataframe[0].value
+        self.assertEqual(cmp_table.iloc[0]["Symbol"], "NVDA")
+        self.assertAlmostEqual(cmp_table.iloc[0]["Change ($)"], 400.0)
+        log_table = sync_tab.dataframe[1].value
         self.assertEqual(list(log_table["Status"]), ["FAILED", "SUCCESS", "SUCCESS"])
-        snap_table = sync_tab.dataframe[1].value
-        self.assertEqual(len(snap_table), len(positions))
+        self.assertAlmostEqual(log_table.iloc[1]["Change ($)"], 100.0)
+        self.assertTrue(pd.isna(log_table.iloc[2]["Change ($)"]))
+
+    def test_compare_sync_positions_handles_new_and_closed_positions(self):
+        before = pd.DataFrame([
+            {"symbol": "AAPL", "quantity": 10.0, "last_price": 100.0, "market_value": 1000.0},
+            {"symbol": "SOLD", "quantity": 5.0, "last_price": 40.0, "market_value": 200.0},
+        ])
+        after = pd.DataFrame([
+            {"symbol": "AAPL", "quantity": 10.0, "last_price": 130.0, "market_value": 1300.0},
+            {"symbol": "NEW", "quantity": 2.0, "last_price": 250.0, "market_value": 500.0},
+        ])
+        cmp = webull_data.compare_sync_positions(before, after).set_index("Symbol")
+        self.assertEqual(list(cmp.index), ["NEW", "AAPL", "SOLD"])
+        self.assertAlmostEqual(cmp.loc["NEW", "Change ($)"], 500.0)
+        self.assertTrue(pd.isna(cmp.loc["NEW", "Change (%)"]))
+        self.assertAlmostEqual(cmp.loc["AAPL", "Change ($)"], 300.0)
+        self.assertAlmostEqual(cmp.loc["AAPL", "Change (%)"], 30.0)
+        self.assertAlmostEqual(cmp.loc["SOLD", "Change ($)"], -200.0)
+        self.assertAlmostEqual(cmp.loc["SOLD", "Change (%)"], -100.0)
 
 
 if __name__ == "__main__":

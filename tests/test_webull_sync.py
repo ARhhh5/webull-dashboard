@@ -149,6 +149,23 @@ class WebullSyncTest(unittest.TestCase):
         self.assertEqual(len(snap_pos), 2)
         self.assertEqual(app.tabs[4].metric[0].value, "1")
 
+    def test_resync_banner_shows_change_vs_previous_sync(self):
+        positions, metrics = webull_data.compute_snapshot(*live_rows(scale=1.0))
+        db_manager.save_webull_data({**metrics, "account_id": "ACC-1"}, positions.rename(columns=webull_data.POSITION_DB),
+                                    pd.DataFrame(columns=db_manager.WEBULL_ORDER_FIELDS),
+                                    synced_at=datetime.now(timezone.utc) - timedelta(days=5))
+        app = self.run_page()
+        patches = self.allow_sync(rows=live_rows(scale=1.5))
+        for p in patches:
+            p.start()
+        try:
+            app.button(key=SYNC_KEY).click()
+            self.run_page(app=app)
+        finally:
+            for p in patches:
+                p.stop()
+        self.assertTrue(any("vs previous sync" in s.value for s in app.success))
+
     def test_sync_failure_keeps_cached_data(self):
         positions, metrics = webull_data.compute_snapshot(*live_rows())
         db_manager.save_webull_data({**metrics, "account_id": "ACC-1"}, positions.rename(columns=webull_data.POSITION_DB),

@@ -359,6 +359,43 @@ def fx_from_metrics(metrics):
                      as_of=as_of or datetime.now(timezone.utc), estimated=bool(metrics.get("fx_estimated")))
 
 
+COMPARE_COLUMNS = ["Symbol", "Before Value", "After Value", "Change ($)", "Change (%)",
+                   "Before Shares", "After Shares", "Before Price", "After Price"]
+
+
+def compare_sync_positions(before_df, after_df):
+    """Position-level comparison between two recorded sync snapshots (USD values)."""
+    def _prep(frame):
+        if frame is None or frame.empty:
+            return pd.DataFrame(columns=["symbol", "quantity", "last_price", "market_value"])
+        out = frame[["symbol", "quantity", "last_price", "market_value"]].copy()
+        for col in ("quantity", "last_price", "market_value"):
+            out[col] = pd.to_numeric(out[col], errors="coerce")
+        return out
+
+    b, a = _prep(before_df), _prep(after_df)
+    if b.empty and a.empty:
+        return pd.DataFrame(columns=COMPARE_COLUMNS)
+    merged = pd.merge(b, a, on="symbol", how="outer", suffixes=("_b", "_a"))
+    before_val = merged["market_value_b"].fillna(0.0)
+    after_val = merged["market_value_a"].fillna(0.0)
+    diff = after_val - before_val
+    pct_chg = np.where(before_val > 0, diff / before_val * 100, np.nan)
+    res = pd.DataFrame({
+        "Symbol": merged["symbol"],
+        "Before Value": before_val,
+        "After Value": after_val,
+        "Change ($)": diff,
+        "Change (%)": pct_chg,
+        "Before Shares": merged["quantity_b"].fillna(0.0),
+        "After Shares": merged["quantity_a"].fillna(0.0),
+        "Before Price": merged["last_price_b"],
+        "After Price": merged["last_price_a"],
+        "_abs": diff.abs(),
+    })
+    return res.sort_values(["_abs", "Symbol"], ascending=[False, True]).drop(columns="_abs").reset_index(drop=True)
+
+
 def _legacy_snapshot(cache):
     """Snapshot synced before the USD fix: totals/cash have no recorded currency, so rebuild from positions."""
     cached = cache["positions"]

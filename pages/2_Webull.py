@@ -8,7 +8,8 @@ import streamlit as st
 
 from core import db_manager, theme
 from core.theme import money, pct
-from core.webull_data import fx_from_metrics, get_dividend_history, get_order_history, get_portfolio, sync_from_webull
+from core.webull_data import (compare_sync_positions, fx_from_metrics, get_dividend_history, get_order_history,
+                              get_portfolio, sync_from_webull)
 
 BANGKOK = ZoneInfo("Asia/Bangkok")
 
@@ -68,9 +69,17 @@ if sync_clicked:
     st.error(f"Sync failed: {error}" + (" · Previously synced data is kept." if last_synced else ""), icon="⚠️")
 
 sync_result = st.session_state.pop("webull_sync_result", None)
+sync_log = db_manager.get_sync_log(limit=200)
+ok_syncs = sync_log[sync_log["status"] == "SUCCESS"].reset_index(drop=True) if not sync_log.empty else sync_log
 if sync_result:
     orders_note = "" if sync_result["orders"] is None else f", {sync_result['orders']} orders"
-    st.success(f"Synced {sync_result['positions']} positions{orders_note} from Webull.", icon="✅")
+    delta_note = ""
+    if len(ok_syncs) >= 2:
+        cur_t, prev_t = float(ok_syncs.iloc[0]["total_value"]), float(ok_syncs.iloc[1]["total_value"])
+        diff_t = cur_t - prev_t
+        pct_t = pct(diff_t / prev_t * 100) if prev_t else "—"
+        delta_note = f" Total Value: {money(cur_t)} ({money(diff_t, signed=True)} / {pct_t} vs previous sync)"
+    st.success(f"Synced {sync_result['positions']} positions{orders_note} from Webull.{delta_note}", icon="✅")
     for warning in sync_result["warnings"]:
         if warning not in (m.get("warnings") or []):  # snapshot warnings are shown below
             st.warning(warning)
@@ -323,8 +332,19 @@ def _sync_notes(row):
     return "; ".join(items) if items else "OK"
 
 
+def _elapsed_label(before_ts, after_ts):
+    if pd.isna(before_ts) or pd.isna(after_ts):
+        return ""
+    secs = max(0, int((after_ts - before_ts).total_seconds()))
+    days, rem = divmod(secs, 86400)
+    hours = rem // 3600
+    if days >= 1:
+        return f"{days}d {hours}h" if hours else f"{days}d"
+    mins = (rem % 3600) // 60
+    return f"{hours}h {mins}m" if hours else f"{mins}m"
+
+
 with tab_sync:
-    sync_log = db_manager.get_sync_log(limit=200)
     if sync_log.empty:
         st.info("No sync history recorded yet. Every time you press **🔄 Sync Live Data from Webull**, a "
                 "timestamped snapshot of your account totals, FX rate, and positions is saved here.")
@@ -332,7 +352,9 @@ with tab_sync:
         log_df = sync_log.copy()
         ts = pd.to_datetime(log_df["synced_at"], errors="coerce", utc=True)
         ts_bkk = ts.dt.tz_convert(BANGKOK)
+        log_df["_ts"] = ts
         log_df["Synced At (Bangkok)"] = ts_bkk.dt.strftime("%Y-%m-%d %H:%M:%S")
+        log_df["Short Label"] = ts_bkk.dt.strftime("%d %b %H:%M")
         log_df["Cash"] = pd.to_numeric(log_df["cash"], errors="coerce").where(
             log_df["cash_status"] != "unverified")
         log_df["FX (USD/THB)"] = [
@@ -340,6 +362,21 @@ with tab_sync:
             for r, est in zip(log_df["fx_rate"], log_df["fx_estimated"])
         ]
         log_df["Notes"] = [_sync_notes(r) for _, r in log_df.iterrows()]
+
+        # Compute change vs the previous successful sync for each SUCCESS row (log_df is newest-first).
+        delta_val, delta_pct = pd.Series(float("nan"), index=log_df.index), pd.Series(float("nan"), index=log_df.index)
+        ok_indices = list(log_df.index[log_df["status"] == "SUCCESS"])
+        for pos_i, idx in enumerate(ok_indices[:-1]):
+            prev_idx = ok_indices[pos_i + 1]
+            cur_v = pd.to_numeric(log_df.loc[idx, "total_value"], errors="coerce")
+            prv_v = pd.to_numeric(log_df.loc[prev_idx, "total_value"], errors="coerce")
+            if pd.notna(cur_v) and pd.notna(prv_v):
+                diff_v = float(cur_v) - float(prv_v)
+                delta_val.loc[idx] = diff_v
+                if prv_v:
+                    delta_pct.loc[idx] = diff_v / float(prv_v) * 100
+        log_df["Change ($)"] = delta_val
+        log_df["Change (%)"] = delta_pct
         ok_log = log_df[log_df["status"] == "SUCCESS"].reset_index(drop=True)
 
         s1, s2, s3 = st.columns(3)
@@ -355,8 +392,9 @@ with tab_sync:
         if len(ok_log) >= 2:
             cur_val, prev_val = float(ok_log.iloc[0]["total_value"]), float(ok_log.iloc[1]["total_value"])
             diff = cur_val - prev_val
-            s3.metric("Change vs Previous Sync", money(diff, signed=True),
-                      pct(diff / prev_val * 100 if prev_val else 0.0))
+            gap = _elapsed_label(ok_log.iloc[1]["_ts"], ok_log.iloc[0]["_ts"])
+            sub_pct = pct(diff / prev_val * 100 if prev_val else 0.0) + (f" ({gap})" if gap else "")
+            s3.metric("Change vs Previous Sync", money(diff, signed=True), sub_pct)
         else:
             s3.metric("Change vs Previous Sync", "—", "Need 2+ successful syncs",
                       delta_color="off", delta_arrow="off")
@@ -374,13 +412,68 @@ with tab_sync:
                 fig.update_xaxes(title=None)
                 st.plotly_chart(fig, width="stretch", theme=None, config=theme.PLOTLY_CONFIG)
 
+            with theme.card("sync-compare", "Compare Two Syncs",
+                            "Pick any two sync timestamps (e.g. today vs 5 or 15 days ago) to see what went up or down"):
+                sync_options = {
+                    int(r["id"]): (f"#{int(r['id'])} · {r['Synced At (Bangkok)']} · "
+                                   f"{money(r['total_value'])} ({int(r['positions'] or 0)} pos)")
+                    for _, r in ok_log.iterrows()
+                }
+                option_ids = list(sync_options)
+                c_before, c_after = st.columns(2)
+                before_id = c_before.selectbox("Baseline (Before)", option_ids, index=1,
+                                               format_func=sync_options.get, key="sync_cmp_before")
+                after_id = c_after.selectbox("Target (After)", option_ids, index=0,
+                                             format_func=sync_options.get, key="sync_cmp_after")
+                row_b = ok_log.loc[ok_log["id"] == before_id].iloc[0]
+                row_a = ok_log.loc[ok_log["id"] == after_id].iloc[0]
+                gap = _elapsed_label(row_b["_ts"], row_a["_ts"])
+                if gap:
+                    st.caption(f"Elapsed: **{gap}** ({row_b['Short Label']} → {row_a['Short Label']})")
+
+                m1, m2, m3, m4 = st.columns(4)
+                tv_b, tv_a = float(row_b["total_value"]), float(row_a["total_value"])
+                tv_d = tv_a - tv_b
+                m1.metric("Total Value", money(tv_a),
+                          f"{money(tv_d, signed=True)} ({pct(tv_d / tv_b * 100 if tv_b else 0.0)})")
+                mv_b, mv_a = float(row_b["market_value"]), float(row_a["market_value"])
+                mv_d = mv_a - mv_b
+                m2.metric("Market Value", money(mv_a),
+                          f"{money(mv_d, signed=True)} ({pct(mv_d / mv_b * 100 if mv_b else 0.0)})")
+                cb_b, cb_a = row_b["Cash"], row_a["Cash"]
+                if pd.notna(cb_b) and pd.notna(cb_a):
+                    m3.metric("Cash", money(float(cb_a)), money(float(cb_a) - float(cb_b), signed=True))
+                else:
+                    m3.metric("Cash", money(float(cb_a)) if pd.notna(cb_a) else "—", "Unverified",
+                              delta_color="off", delta_arrow="off")
+                op_b, op_a = float(row_b["open_pnl"]), float(row_a["open_pnl"])
+                m4.metric("Open PnL", money(op_a, signed=True), money(op_a - op_b, signed=True))
+
+                cmp_df = compare_sync_positions(db_manager.get_sync_positions(before_id),
+                                                db_manager.get_sync_positions(after_id))
+                if not cmp_df.empty:
+                    st.dataframe(
+                        cmp_df.style.map(theme.pnl_color, subset=["Change ($)", "Change (%)"]),
+                        hide_index=True, width="stretch", height=280, column_config={
+                            "Before Value": st.column_config.NumberColumn(format="$%.2f"),
+                            "After Value": st.column_config.NumberColumn(format="$%.2f"),
+                            "Change ($)": st.column_config.NumberColumn(format="$%+.2f"),
+                            "Change (%)": st.column_config.NumberColumn(format="%+.2f%%"),
+                            "Before Shares": st.column_config.NumberColumn(format="%.4f"),
+                            "After Shares": st.column_config.NumberColumn(format="%.4f"),
+                            "Before Price": st.column_config.NumberColumn(format="$%.2f"),
+                            "After Price": st.column_config.NumberColumn(format="$%.2f"),
+                        })
+
         with theme.card("sync-log", "Sync History Log",
-                        "Saved in SQLite (portfolio.db) every time you click Sync · download a DB backup in the sidebar to keep across cloud restarts"):
+                        "Recorded automatically every time you press Sync (USD base · Bangkok time)"):
             display_log = pd.DataFrame({
                 "ID": pd.to_numeric(log_df["id"], errors="coerce").astype("Int64"),
                 "Synced At (Bangkok)": log_df["Synced At (Bangkok)"],
                 "Status": log_df["status"],
                 "Total Value": pd.to_numeric(log_df["total_value"], errors="coerce"),
+                "Change ($)": pd.to_numeric(log_df["Change ($)"], errors="coerce"),
+                "Change (%)": pd.to_numeric(log_df["Change (%)"], errors="coerce"),
                 "Market Value": pd.to_numeric(log_df["market_value"], errors="coerce"),
                 "Cash": log_df["Cash"],
                 "Open PnL": pd.to_numeric(log_df["open_pnl"], errors="coerce"),
@@ -391,21 +484,22 @@ with tab_sync:
                 "FX (USD/THB)": log_df["FX (USD/THB)"],
                 "Notes": log_df["Notes"],
             })
-            st.dataframe(display_log, hide_index=True, width="stretch", height=300, column_config={
+            st.dataframe(
+                display_log.style.map(theme.pnl_color, subset=["Change ($)", "Change (%)"]),
+                hide_index=True, width="stretch", height=300, column_config={
                 "Total Value": st.column_config.NumberColumn(format="$%.2f"),
+                "Change ($)": st.column_config.NumberColumn(format="$%+.2f"),
+                "Change (%)": st.column_config.NumberColumn(format="%+.2f%%"),
                 "Market Value": st.column_config.NumberColumn(format="$%.2f"),
                 "Cash": st.column_config.NumberColumn(format="$%.2f"),
                 "Open PnL": st.column_config.NumberColumn(format="$%+.2f"),
                 "Open PnL %": st.column_config.NumberColumn(format="%+.2f%%"),
                 "Day PnL": st.column_config.NumberColumn(format="$%+.2f"),
             })
-            st.download_button("⬇️ Download Sync History (CSV)",
-                               data=display_log.to_csv(index=False).encode("utf-8"),
-                               file_name="webull_sync_history.csv", mime="text/csv", key="sync_history_csv")
 
-        if not ok_log.empty:
+        if len(ok_log) == 1:
             with theme.card("sync-snap", "Positions Snapshot at Selected Sync",
-                            "Holdings saved at the time of that sync"):
+                            "Saved automatically at this sync — press Sync again in a few days to compare changes"):
                 snap_labels = {
                     int(r["id"]): (f"#{int(r['id'])} · {r['Synced At (Bangkok)']} · "
                                    f"{money(r['total_value'])} · {int(r['positions'] or 0)} positions")
