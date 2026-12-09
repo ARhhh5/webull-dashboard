@@ -100,6 +100,18 @@ _SUMMARY_CURRENCY_DDL = [
 ]
 _SYNC_LOG_FIELDS = ["synced_at", "account_id", "total_value", "market_value", "cash", "open_pnl", "open_pnl_pct",
                     "day_pnl", "positions", *WEBULL_CURRENCY_FIELDS]
+_SYNC_LOG_V1_COLUMNS = ["id", *_SYNC_LOG_FIELDS]
+_SYNC_LOG_V2_FIELDS = ["synced_at", "account_id", "status", "error", "orders_count",
+                       "total_value", "market_value", "cash", "open_pnl", "open_pnl_pct",
+                       "day_pnl", "positions", *WEBULL_CURRENCY_FIELDS]
+
+_SYNC_LOG_V1_DDL = """CREATE TABLE IF NOT EXISTS webull_sync_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, synced_at TEXT NOT NULL, account_id TEXT,
+    total_value REAL, market_value REAL, cash REAL, open_pnl REAL, open_pnl_pct REAL, day_pnl REAL,
+    positions INTEGER, base_currency TEXT, account_currency TEXT, cash_status TEXT, cash_detail TEXT,
+    fx_rate REAL, fx_source TEXT, fx_as_of TEXT, fx_estimated INTEGER, reported_market_value REAL,
+    reported_open_pnl REAL, reported_cash REAL, reconciliation_diff_pct REAL, warnings TEXT,
+    raw_balance TEXT)"""
 
 def _rebuild_without_new_columns(table, keep_columns):
     """Down-migration that removes added columns by rebuilding the table: dropping a column in place needs
@@ -112,22 +124,49 @@ def _rebuild_without_new_columns(table, keep_columns):
             f"ALTER TABLE {table}__rollback RENAME TO {table}"]
 
 
+def _rebuild_sync_log_v1():
+    """SQLite 3.34-compatible down-migration removing v2 sync-log columns."""
+    cols = ", ".join(_SYNC_LOG_V1_COLUMNS)
+    ddl = _SYNC_LOG_V1_DDL.replace("CREATE TABLE IF NOT EXISTS webull_sync_log", "CREATE TABLE webull_sync_log__rollback", 1)
+    return [ddl,
+            f"INSERT INTO webull_sync_log__rollback ({cols}) SELECT {cols} FROM webull_sync_log",
+            "DROP TABLE webull_sync_log",
+            "ALTER TABLE webull_sync_log__rollback RENAME TO webull_sync_log"]
+
+
 # (version, name, up statements, down statements). Downs only drop what the matching up added.
 # Only SQL supported by SQLite 3.34 (Streamlit Community Cloud) may be used here.
 MIGRATIONS = [
     (1, "usd_base_currency",
      [f"ALTER TABLE webull_summary ADD COLUMN {name} {kind}" for name, kind in _SUMMARY_CURRENCY_DDL]
      + ["ALTER TABLE webull_positions ADD COLUMN fx_to_usd REAL",
-        """CREATE TABLE IF NOT EXISTS webull_sync_log (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, synced_at TEXT NOT NULL, account_id TEXT,
-            total_value REAL, market_value REAL, cash REAL, open_pnl REAL, open_pnl_pct REAL, day_pnl REAL,
-            positions INTEGER, base_currency TEXT, account_currency TEXT, cash_status TEXT, cash_detail TEXT,
-            fx_rate REAL, fx_source TEXT, fx_as_of TEXT, fx_estimated INTEGER, reported_market_value REAL,
-            reported_open_pnl REAL, reported_cash REAL, reconciliation_diff_pct REAL, warnings TEXT,
-            raw_balance TEXT)"""],
+        _SYNC_LOG_V1_DDL],
      ["DROP TABLE IF EXISTS webull_sync_log"]
      + _rebuild_without_new_columns("webull_positions", WEBULL_POSITION_FIELDS)
      + _rebuild_without_new_columns("webull_summary", ["id", *WEBULL_SUMMARY_FIELDS, "last_synced"])),
+    (2, "sync_history_details",
+     ["ALTER TABLE webull_sync_log ADD COLUMN status TEXT DEFAULT 'SUCCESS'",
+      "ALTER TABLE webull_sync_log ADD COLUMN error TEXT",
+      "ALTER TABLE webull_sync_log ADD COLUMN orders_count INTEGER",
+      """CREATE TABLE IF NOT EXISTS webull_sync_positions (
+          sync_id        INTEGER NOT NULL,
+          symbol         TEXT    NOT NULL,
+          quantity       REAL,
+          avg_cost       REAL,
+          last_price     REAL,
+          market_value   REAL,
+          cost_basis     REAL,
+          open_pnl       REAL,
+          open_pnl_pct   REAL,
+          day_change_pct REAL,
+          day_pnl        REAL,
+          weight_pct     REAL,
+          currency       TEXT,
+          fx_to_usd      REAL
+      )""",
+      "CREATE INDEX IF NOT EXISTS idx_webull_sync_positions_sync_id ON webull_sync_positions (sync_id)"],
+     ["DROP TABLE IF EXISTS webull_sync_positions",
+      *_rebuild_sync_log_v1()]),
 ]
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 _USER_TABLES = ("dime_trades", "dime_dividends", "webull_summary", "webull_positions", "webull_orders")
@@ -503,14 +542,16 @@ def _summary_value(summary, field):
 
 
 def save_webull_data(summary, positions, orders=None, synced_at=None, db_path=None):
-    """Replace the cached Webull snapshot in one transaction and append it to webull_sync_log.
+    """Replace the cached Webull snapshot in one transaction and append it (with positions) to sync history.
 
     summary: dict with WEBULL_SUMMARY_FIELDS (+ optional WEBULL_CURRENCY_FIELDS); positions / orders:
     DataFrames with the snake_case fields. orders=None keeps the previously cached orders.
     """
     synced = (synced_at or datetime.now(timezone.utc)).isoformat(timespec="seconds")
+    orders_count = None if orders is None else int(len(orders))
     init_db(db_path)
     summary_fields = [*WEBULL_SUMMARY_FIELDS, *WEBULL_CURRENCY_FIELDS]
+    log_row = {**summary, "status": "SUCCESS", "error": None, "orders_count": orders_count}
     with closing(_connect(db_path)) as conn, conn:
         conn.execute("DELETE FROM webull_summary")
         conn.execute(_insert_sql("webull_summary", ["id", *summary_fields, "last_synced"]),
@@ -521,9 +562,24 @@ def save_webull_data(summary, positions, orders=None, synced_at=None, db_path=No
         if orders is not None:
             conn.execute("DELETE FROM webull_orders")
             conn.executemany(_insert_sql("webull_orders", WEBULL_ORDER_FIELDS), _records(orders, WEBULL_ORDER_FIELDS))
-        log_fields = _SYNC_LOG_FIELDS[2:]
-        conn.execute(_insert_sql("webull_sync_log", _SYNC_LOG_FIELDS),
-                     [synced, summary.get("account_id"), *[_summary_value(summary, f) for f in log_fields]])
+        log_fields = _SYNC_LOG_V2_FIELDS[2:]
+        cur = conn.execute(_insert_sql("webull_sync_log", _SYNC_LOG_V2_FIELDS),
+                           [synced, summary.get("account_id"), *[_summary_value(log_row, f) for f in log_fields]])
+        sync_id = cur.lastrowid
+        pos_rows = [(sync_id, *row) for row in _records(positions, position_fields)]
+        if pos_rows:
+            conn.executemany(_insert_sql("webull_sync_positions", ["sync_id", *position_fields]), pos_rows)
+
+
+def log_sync_failure(error, account_id=None, synced_at=None, db_path=None):
+    """Record a failed Webull sync attempt without altering the cached portfolio snapshot."""
+    synced = (synced_at or datetime.now(timezone.utc)).isoformat(timespec="seconds")
+    init_db(db_path)
+    with closing(_connect(db_path)) as conn, conn:
+        return conn.execute(
+            "INSERT INTO webull_sync_log (synced_at, account_id, status, error) VALUES (?, ?, 'FAILED', ?)",
+            (synced, account_id, str(error)[:500]),
+        ).lastrowid
 
 
 def get_webull_data(db_path=None):
@@ -546,7 +602,22 @@ def get_webull_data(db_path=None):
             "last_synced": summary["last_synced"] if summary else None}
 
 
-def get_sync_log(limit=50, db_path=None):
+def get_sync_log(limit=100, db_path=None):
     init_db(db_path)
     with closing(_connect(db_path)) as conn:
-        return pd.read_sql_query("SELECT * FROM webull_sync_log ORDER BY id DESC LIMIT ?", conn, params=(limit,))
+        df = pd.read_sql_query("SELECT * FROM webull_sync_log ORDER BY id DESC LIMIT ?", conn, params=(limit,))
+    if "status" in df.columns:
+        df["status"] = df["status"].fillna("SUCCESS")
+    else:
+        df["status"] = "SUCCESS"
+    return df
+
+
+def get_sync_positions(sync_id, db_path=None):
+    init_db(db_path)
+    with closing(_connect(db_path)) as conn:
+        return pd.read_sql_query(
+            f"SELECT {', '.join(WEBULL_POSITION_FIELDS)}, fx_to_usd FROM webull_sync_positions "
+            "WHERE sync_id = ? ORDER BY market_value DESC",
+            conn, params=(int(sync_id),),
+        )
