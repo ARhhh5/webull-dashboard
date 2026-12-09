@@ -49,6 +49,27 @@ class ComputeSnapshotTest(unittest.TestCase):
         # The old bug: THB account totals were shown with a $ sign (~33.6x too large).
         self.assertLess(m["total_value"], float(webull_app_case()[2]["total_market_value"]) / 30)
 
+    def test_webull_app_dec_2026_reference_case(self):
+        """Webull App 2026-12-09: 34 positions, USD 7,180.23 total (7,101.51 MV + 78.72 cash),
+        Open PnL -6,772.97 (-48.82%), while Webull API reports THB totals @ 33.871."""
+        dec_fx = fx.FxRate(rate=33.871, source="test quote", as_of=AS_OF)
+        rows = [pos(f"S{i:02d}", 1.0, 400.0, 200.0) for i in range(33)] + [pos("LAST", 1.0, 674.48, 501.51)]
+        balance = {"total_asset_currency": "THB", "total_market_value": str(7101.51 * dec_fx.rate),
+                   "total_cash_balance": str(78.72 * dec_fx.rate),
+                   "total_unrealized_profit_loss": str(-6772.97 * dec_fx.rate),
+                   "account_currency_assets": [
+                       {"currency": "USD", "cash_balance": "78.72", "market_value": "7101.51"},
+                       {"currency": "THB", "cash_balance": "0.00", "market_value": "0.00"},
+                   ]}
+        _, m = webull_data.compute_snapshot(rows, {}, balance, fx_lookup=lambda: dec_fx)
+        self.assertEqual(m["positions"], 34)
+        self.assertAlmostEqual(m["total_value"], 7180.23, places=2)
+        self.assertAlmostEqual(m["market_value"], 7101.51, places=2)
+        self.assertAlmostEqual(m["cash"], 78.72, places=2)
+        self.assertAlmostEqual(m["open_pnl"], -6772.97, places=2)
+        self.assertEqual(round(m["open_pnl_pct"], 2), -48.82)
+        self.assertEqual(m["warnings"], [])
+
     def test_usd_account_needs_no_fx(self):
         rows = [pos("AAPL", 10, 150, 200)]
         balance = {"total_asset_currency": "USD", "account_currency_assets": [{"currency": "USD", "cash_balance": "50"}]}

@@ -1,14 +1,28 @@
+import os
+import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import pandas as pd
 from streamlit.testing.v1 import AppTest
 
-from core import webull_data
+from core import db_manager, webull_data
 
 
 class WebullTabsTest(unittest.TestCase):
+    def setUp(self):
+        fd, self.db = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        os.remove(self.db)
+        self.db_patch = patch.object(db_manager, "DB_PATH", self.db)
+        self.db_patch.start()
+
+    def tearDown(self):
+        self.db_patch.stop()
+        if os.path.exists(self.db):
+            os.remove(self.db)
+
     def render(self, empty=False, missing_prices=False):
         rows, day, summary = webull_data._mock()
         positions, metrics = webull_data.compute_snapshot([] if empty else rows, {} if missing_prices else day, summary)
@@ -25,7 +39,7 @@ class WebullTabsTest(unittest.TestCase):
             app = AppTest.from_file("../pages/2_Webull.py").run(timeout=30)
         self.assertEqual(len(app.exception), 0)
         self.assertEqual([t.label for t in app.tabs], [
-            "📊 Dashboard Overview", "📈 Position Performance", "📝 Trade History", "💰 Dividends"])
+            "📊 Dashboard Overview", "📈 Position Performance", "📝 Trade History", "💰 Dividends", "🕒 Sync History"])
         return app
 
     def test_tab_contents(self):
@@ -62,6 +76,32 @@ class WebullTabsTest(unittest.TestCase):
         self.assertEqual(len(app.tabs[1].dataframe), 0)
         self.assertEqual(len(app.tabs[2].dataframe), 0)
         self.assertTrue(any("No orders" in info.value for info in app.tabs[2].info))
+        self.assertTrue(any("No sync history" in info.value for info in app.tabs[4].info))
+
+    def test_sync_history_tab_shows_records_and_snapshots(self):
+        rows, day, summary = webull_data._mock()
+        positions, metrics = webull_data.compute_snapshot(rows, day, summary)
+        t0 = datetime(2026, 12, 9, 6, 0, tzinfo=timezone.utc)
+        db_manager.save_webull_data({**metrics, "account_id": "ACC-1"},
+                                    positions.rename(columns=webull_data.POSITION_DB),
+                                    pd.DataFrame(columns=db_manager.WEBULL_ORDER_FIELDS),
+                                    synced_at=t0)
+        db_manager.save_webull_data({**metrics, "account_id": "ACC-1", "total_value": metrics["total_value"] + 100.0},
+                                    positions.rename(columns=webull_data.POSITION_DB),
+                                    pd.DataFrame(columns=db_manager.WEBULL_ORDER_FIELDS),
+                                    synced_at=t0 + timedelta(hours=1))
+        db_manager.log_sync_failure("2FA timeout", account_id="ACC-1", synced_at=t0 + timedelta(hours=2))
+
+        app = self.render()
+        sync_tab = app.tabs[4]
+        self.assertEqual([m.label for m in sync_tab.metric],
+                         ["Recorded Syncs", "Latest Sync", "Change vs Previous Sync"])
+        self.assertEqual(sync_tab.metric[0].value, "3")
+        self.assertEqual(sync_tab.metric[2].value, "+$100.00")
+        log_table = sync_tab.dataframe[0].value
+        self.assertEqual(list(log_table["Status"]), ["FAILED", "SUCCESS", "SUCCESS"])
+        snap_table = sync_tab.dataframe[1].value
+        self.assertEqual(len(snap_table), len(positions))
 
 
 if __name__ == "__main__":

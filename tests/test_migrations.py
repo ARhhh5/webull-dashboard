@@ -51,8 +51,10 @@ class MigrationTest(unittest.TestCase):
         self.assertEqual({k: v for k, v in db_manager.row_counts(self.db).items()}, self.before)
         self.assertTrue(set(db_manager.WEBULL_CURRENCY_FIELDS) <= columns(self.db, "webull_summary"))
         self.assertIn("fx_to_usd", columns(self.db, "webull_positions"))
+        self.assertTrue({"status", "error", "orders_count"} <= columns(self.db, "webull_sync_log"))
+        self.assertIn("symbol", columns(self.db, "webull_sync_positions"))
         [backup] = self.backups()
-        self.assertIn("pre-migrate-v0-to-v1", backup.name)
+        self.assertIn(f"pre-migrate-v0-to-v{db_manager.SCHEMA_VERSION}", backup.name)
         self.assertEqual(db_manager.schema_version(backup), 0)
         self.assertEqual(db_manager.row_counts(backup), self.before)
         # Re-running is a no-op: no second backup.
@@ -77,10 +79,13 @@ class MigrationTest(unittest.TestCase):
         v0_columns = {t: columns(self.db, t) for t in self.before}
         db_manager.init_db(self.db)
         result = db_manager.rollback(0, self.db)
-        self.assertEqual((result["from_version"], result["to_version"]), (1, 0))
+        self.assertEqual((result["from_version"], result["to_version"]), (db_manager.SCHEMA_VERSION, 0))
         self.assertTrue(result["backup"].exists())
         self.assertEqual({t: columns(self.db, t) for t in self.before}, v0_columns)
         self.assertNotIn("webull_sync_log", db_manager.row_counts(self.db))
+        with closing(sqlite3.connect(self.db)) as conn:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        self.assertNotIn("webull_sync_positions", tables)
         self.assertEqual(db_manager.row_counts(self.db), self.before)
         self.assertEqual({t: dump(t) for t in self.before}, before)
 
@@ -90,6 +95,26 @@ class MigrationTest(unittest.TestCase):
         self.assertTrue(restored["backup"].exists())  # current DB saved before being replaced
         self.assertEqual(db_manager.schema_version(self.db), 0)
         self.assertEqual(db_manager.row_counts(self.db), self.before)
+
+    def test_v1_to_v2_migration_and_rollback_preserves_sync_log(self):
+        db_manager.migrate(self.db, target=1)
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("INSERT INTO webull_sync_log (synced_at, account_id, total_value, market_value, cash, "
+                         "open_pnl, open_pnl_pct, positions, base_currency) "
+                         "VALUES ('2026-11-12T01:27:00+00:00', 'ACC-1', 100, 90, 10, 5, 5.8, 1, 'USD')")
+        res = db_manager.migrate(self.db, target=2)
+        self.assertEqual((res["from_version"], res["to_version"]), (1, 2))
+        log = db_manager.get_sync_log(db_path=self.db)
+        self.assertEqual(len(log), 1)
+        self.assertEqual(log.loc[0, "status"], "SUCCESS")
+        self.assertEqual(log.loc[0, "account_id"], "ACC-1")
+
+        db_manager.log_sync_failure("2FA timeout", account_id="ACC-1", db_path=self.db)
+        rb = db_manager.rollback(1, self.db)
+        self.assertEqual((rb["from_version"], rb["to_version"]), (2, 1))
+        self.assertFalse({"status", "error", "orders_count"} & columns(self.db, "webull_sync_log"))
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM webull_sync_log").fetchone()[0], 2)
 
     def test_failed_migration_is_atomic(self):
         bad = [(1, "broken", ["ALTER TABLE webull_summary ADD COLUMN fx_rate REAL", "THIS IS NOT SQL"], [])]

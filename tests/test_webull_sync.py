@@ -141,6 +141,13 @@ class WebullSyncTest(unittest.TestCase):
         self.assertTrue(any("Synced 2 positions, 2 orders" in s.value for s in app.success))
         self.assertEqual(app.tabs[0].metric[0].value, money(webull_data.compute_snapshot(*live_rows())[1]["total_value"]))
         self.assertIsNotNone(db_manager.get_webull_data()["summary"])
+        log = db_manager.get_sync_log()
+        self.assertEqual(len(log), 1)
+        self.assertEqual(log.loc[0, "status"], "SUCCESS")
+        self.assertEqual(int(log.loc[0, "orders_count"]), 2)
+        snap_pos = db_manager.get_sync_positions(int(log.loc[0, "id"]))
+        self.assertEqual(len(snap_pos), 2)
+        self.assertEqual(app.tabs[4].metric[0].value, "1")
 
     def test_sync_failure_keeps_cached_data(self):
         positions, metrics = webull_data.compute_snapshot(*live_rows())
@@ -153,6 +160,9 @@ class WebullSyncTest(unittest.TestCase):
         self.run_page(app=app)
         self.assertTrue(any("401 UNAUTHORIZED" in e.value and "kept" in e.value for e in app.error))
         self.assertEqual(db_manager.get_webull_data()["summary"], before)
+        log = db_manager.get_sync_log()
+        self.assertEqual(log.loc[0, "status"], "FAILED")
+        self.assertIn("401 UNAUTHORIZED", log.loc[0, "error"])
 
     def test_missing_secrets_message(self):
         self.connect.side_effect = KeyError("Webull")
