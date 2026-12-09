@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -5,7 +6,7 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from core import theme
+from core import db_manager, theme
 from core.theme import money, pct
 from core.webull_data import fx_from_metrics, get_dividend_history, get_order_history, get_portfolio, sync_from_webull
 
@@ -60,6 +61,10 @@ if sync_clicked:
     if result:
         st.session_state["webull_sync_result"] = result
         st.rerun()
+    try:
+        db_manager.log_sync_failure(error, account_id=None if data["is_mock"] else data["account_id"])
+    except Exception:
+        pass
     st.error(f"Sync failed: {error}" + (" · Previously synced data is kept." if last_synced else ""), icon="⚠️")
 
 sync_result = st.session_state.pop("webull_sync_result", None)
@@ -87,8 +92,8 @@ if not data["is_mock"]:
 
 st.write("")
 
-tab_overview, tab_positions, tab_history, tab_div = st.tabs([
-    "📊 Dashboard Overview", "📈 Position Performance", "📝 Trade History", "💰 Dividends",
+tab_overview, tab_positions, tab_history, tab_div, tab_sync = st.tabs([
+    "📊 Dashboard Overview", "📈 Position Performance", "📝 Trade History", "💰 Dividends", "🕒 Sync History",
 ])
 
 with tab_overview:
@@ -303,3 +308,126 @@ with tab_div:
                     "Yield %": st.column_config.NumberColumn(format="%.2f%%"),
                     "Yield on Cost %": st.column_config.NumberColumn(format="%.2f%%"),
                 })
+
+# ============ Sync History ============
+def _sync_notes(row):
+    if row["status"] == "FAILED":
+        return row.get("error") or "Sync failed"
+    raw = row.get("warnings")
+    if not raw:
+        return "OK"
+    try:
+        items = json.loads(raw) if isinstance(raw, str) else list(raw)
+    except (TypeError, ValueError):
+        return str(raw)
+    return "; ".join(items) if items else "OK"
+
+
+with tab_sync:
+    sync_log = db_manager.get_sync_log(limit=200)
+    if sync_log.empty:
+        st.info("No sync history recorded yet. Every time you press **🔄 Sync Live Data from Webull**, a "
+                "timestamped snapshot of your account totals, FX rate, and positions is saved here.")
+    else:
+        log_df = sync_log.copy()
+        ts = pd.to_datetime(log_df["synced_at"], errors="coerce", utc=True)
+        log_df["Synced At (Bangkok)"] = ts.dt.tz_convert(BANGKOK).dt.strftime("%Y-%m-%d %H:%M:%S")
+        log_df["Cash"] = pd.to_numeric(log_df["cash"], errors="coerce").where(
+            log_df["cash_status"] != "unverified")
+        log_df["FX (USD/THB)"] = [
+            f"{float(r):,.2f}" + (" (est.)" if est else "") if pd.notna(r) else "—"
+            for r, est in zip(log_df["fx_rate"], log_df["fx_estimated"])
+        ]
+        log_df["Notes"] = [_sync_notes(r) for _, r in log_df.iterrows()]
+        ok_log = log_df[log_df["status"] == "SUCCESS"].reset_index(drop=True)
+
+        s1, s2, s3 = st.columns(3)
+        failed_count = int((log_df["status"] != "SUCCESS").sum())
+        s1.metric("Recorded Syncs", len(log_df), f"{len(ok_log)} succeeded · {failed_count} failed",
+                  delta_color="off", delta_arrow="off")
+        latest = log_df.iloc[0]
+        latest_sub = latest["status"] + (f" · {int(latest['positions'])} positions"
+                                         if pd.notna(latest["positions"]) else "")
+        s2.metric("Latest Sync", latest["Synced At (Bangkok)"] or "—", latest_sub,
+                  delta_color="off", delta_arrow="off")
+        if len(ok_log) >= 2:
+            cur_val, prev_val = float(ok_log.iloc[0]["total_value"]), float(ok_log.iloc[1]["total_value"])
+            diff = cur_val - prev_val
+            s3.metric("Change vs Previous Sync", money(diff, signed=True),
+                      pct(diff / prev_val * 100 if prev_val else 0.0))
+        else:
+            s3.metric("Change vs Previous Sync", "—", "Need 2+ successful syncs",
+                      delta_color="off", delta_arrow="off")
+        st.write("")
+
+        if len(ok_log) >= 2:
+            with theme.card("sync-trend", "Account Value Over Syncs", "USD base · oldest to newest"):
+                trend = ok_log.iloc[::-1].copy()
+                fig = px.line(trend, x="Synced At (Bangkok)", y=["total_value", "market_value"], markers=True,
+                              color_discrete_sequence=["#38bdf8", "#facc15"])
+                fig.for_each_trace(lambda t: t.update(
+                    name={"total_value": "Total Account Value", "market_value": "Market Value"}.get(t.name, t.name)))
+                theme.style_fig(fig, 300).update_layout(legend=dict(orientation="h", y=1.12, x=0, title=None))
+                fig.update_yaxes(tickformat="$,.0f", title=None)
+                fig.update_xaxes(title=None)
+                st.plotly_chart(fig, width="stretch", theme=None, config=theme.PLOTLY_CONFIG)
+
+        with theme.card("sync-log", "Sync History Log",
+                        "Saved in SQLite (portfolio.db) every time you click Sync · download a DB backup in the sidebar to keep across cloud restarts"):
+            display_log = pd.DataFrame({
+                "ID": pd.to_numeric(log_df["id"], errors="coerce").astype("Int64"),
+                "Synced At (Bangkok)": log_df["Synced At (Bangkok)"],
+                "Status": log_df["status"],
+                "Total Value": pd.to_numeric(log_df["total_value"], errors="coerce"),
+                "Market Value": pd.to_numeric(log_df["market_value"], errors="coerce"),
+                "Cash": log_df["Cash"],
+                "Open PnL": pd.to_numeric(log_df["open_pnl"], errors="coerce"),
+                "Open PnL %": pd.to_numeric(log_df["open_pnl_pct"], errors="coerce"),
+                "Day PnL": pd.to_numeric(log_df["day_pnl"], errors="coerce"),
+                "Positions": pd.to_numeric(log_df["positions"], errors="coerce").astype("Int64"),
+                "Orders": pd.to_numeric(log_df["orders_count"], errors="coerce").astype("Int64"),
+                "FX (USD/THB)": log_df["FX (USD/THB)"],
+                "Notes": log_df["Notes"],
+            })
+            st.dataframe(display_log, hide_index=True, width="stretch", height=300, column_config={
+                "Total Value": st.column_config.NumberColumn(format="$%.2f"),
+                "Market Value": st.column_config.NumberColumn(format="$%.2f"),
+                "Cash": st.column_config.NumberColumn(format="$%.2f"),
+                "Open PnL": st.column_config.NumberColumn(format="$%+.2f"),
+                "Open PnL %": st.column_config.NumberColumn(format="%+.2f%%"),
+                "Day PnL": st.column_config.NumberColumn(format="$%+.2f"),
+            })
+            st.download_button("⬇️ Download Sync History (CSV)",
+                               data=display_log.to_csv(index=False).encode("utf-8"),
+                               file_name="webull_sync_history.csv", mime="text/csv", key="sync_history_csv")
+
+        if not ok_log.empty:
+            with theme.card("sync-snap", "Positions Snapshot at Selected Sync",
+                            "Holdings saved at the time of that sync"):
+                snap_labels = {
+                    int(r["id"]): (f"#{int(r['id'])} · {r['Synced At (Bangkok)']} · "
+                                   f"{money(r['total_value'])} · {int(r['positions'] or 0)} positions")
+                    for _, r in ok_log.iterrows()
+                }
+                selected_sync = st.selectbox("Select sync", list(snap_labels), format_func=snap_labels.get,
+                                             key="sync_snap_select")
+                snap_pos = db_manager.get_sync_positions(selected_sync)
+                if snap_pos.empty:
+                    st.caption("No per-position snapshot recorded for this sync.")
+                else:
+                    snap_view = snap_pos[["symbol", "quantity", "avg_cost", "last_price", "market_value",
+                                          "open_pnl", "open_pnl_pct", "weight_pct", "currency"]].rename(columns={
+                        "symbol": "Symbol", "quantity": "Quantity", "avg_cost": "Avg Cost",
+                        "last_price": "Last Price", "market_value": "Market Value",
+                        "open_pnl": "Open PnL", "open_pnl_pct": "Open PnL %",
+                        "weight_pct": "Weight %", "currency": "Currency",
+                    })
+                    st.dataframe(snap_view, hide_index=True, width="stretch", column_config={
+                        "Quantity": st.column_config.NumberColumn(format="%.4f"),
+                        "Avg Cost": st.column_config.NumberColumn(format="$%.2f"),
+                        "Last Price": st.column_config.NumberColumn(format="$%.2f"),
+                        "Market Value": st.column_config.NumberColumn(format="$%.2f"),
+                        "Open PnL": st.column_config.NumberColumn(format="$%+.2f"),
+                        "Open PnL %": st.column_config.NumberColumn(format="%+.2f%%"),
+                        "Weight %": st.column_config.NumberColumn(format="%.1f%%"),
+                    })
