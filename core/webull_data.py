@@ -105,11 +105,27 @@ def _connect():
     return api_client, trade, account_id
 
 
+def _fetch_balance(api_client, trade, account_id):
+    """Fetch account balance requesting USD totals first, falling back to the default endpoint."""
+    try:
+        from webull.trade.request.v2.get_account_balance_request import AccountBalanceRequest
+
+        req = AccountBalanceRequest()
+        req.set_account_id(account_id)
+        req.set_total_asset_currency("USD")
+        resp = api_client.get_response(req)
+        if resp.status_code == 200:
+            return _json_or_raise(resp, "Account balance") or {}
+    except Exception:
+        pass
+    return _json_or_raise(trade.account_v2.get_account_balance(account_id), "Account balance") or {}
+
+
 def _fetch_account(api_client, trade, account_id):
     """Balance (raw API dict), positions and day change over an already-authenticated connection."""
     from webull.data.quotes.market_data import MarketData
 
-    balance = _json_or_raise(trade.account_v2.get_account_balance(account_id), "Account balance") or {}
+    balance = _fetch_balance(api_client, trade, account_id)
     positions = _json_or_raise(trade.account_v2.get_account_position(account_id), "Positions") or []
 
     rows = []
@@ -237,7 +253,7 @@ def compute_snapshot(rows, day_change, balance, fx_lookup=None, now=None):
     needs_fx = bool(value_ccys - {"USD", None})  # an unknown currency cannot be fixed by FX
     reported_mv = _num(balance.get("total_market_value"), None)
 
-    rate = fx_lookup() if fx_lookup and (needs_fx or (account_ccy and account_ccy != "USD")) else None
+    rate = fx_lookup() if fx_lookup and needs_fx else None
     if rate is None and needs_fx:
         usd_rows = [r for r in rows if _ccy(r.get("Currency")) == "USD"]
         usd_mv = sum(r["Quantity"] * r["Last Price"] for r in usd_rows)
@@ -288,6 +304,11 @@ def compute_snapshot(rows, day_change, balance, fx_lookup=None, now=None):
     prev_total = market_value - (day_pnl or 0.0)
 
     reported_usd = fx.to_usd(reported_mv, account_ccy, rate) if reported_mv is not None else None
+    if reported_usd is None and cash_items:
+        usd_bucket = next((_num(i.get("market_value"), None) for i in cash_items if _ccy(i.get("currency")) == "USD"),
+                          None)
+        if usd_bucket is not None:
+            reported_usd, account_ccy, reported_mv = usd_bucket, "USD", usd_bucket
     recon = None
     if reported_usd and market_value and not (rate is not None and rate.estimated):
         recon = (market_value - reported_usd) / reported_usd * 100

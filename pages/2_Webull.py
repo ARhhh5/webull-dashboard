@@ -8,7 +8,7 @@ import streamlit as st
 
 from core import db_manager, theme
 from core.theme import money, pct
-from core.webull_data import (compare_sync_positions, fx_from_metrics, get_dividend_history, get_order_history,
+from core.webull_data import (compare_sync_positions, get_dividend_history, get_order_history,
                               get_portfolio, sync_from_webull)
 
 BANGKOK = ZoneInfo("Asia/Bangkok")
@@ -88,16 +88,11 @@ if data["is_mock"]:
     st.info("No Webull data saved yet: the figures below are sample data. Press **🔄 Sync Live Data from Webull** "
             "to fetch your account, then approve the request in the Webull app.", icon="🧪")
 
-# Currency audit trail: everything below is USD; show how it got there and anything unverified.
+# All Webull figures are USD; show any data warnings and the cash status.
 for warning in m.get("warnings") or []:
     st.warning(warning, icon="⚠️")
 if not data["is_mock"]:
-    snapshot_fx = fx_from_metrics(m)
-    parts = [f"Base currency **{m.get('base_currency') or 'USD'}**",
-             f"Webull account currency **{m.get('account_currency') or 'not reported'}**",
-             f"Cash: {m.get('cash_detail') or '—'}"]
-    parts.append(f"FX: {snapshot_fx.label(BANGKOK)}" if snapshot_fx else "FX: not needed (all amounts in USD)")
-    st.caption(" · ".join(parts))
+    st.caption(f"Currency **USD** · Cash: {m.get('cash_detail') or '—'}")
 
 st.write("")
 
@@ -347,7 +342,7 @@ def _elapsed_label(before_ts, after_ts):
 with tab_sync:
     if sync_log.empty:
         st.info("No sync history recorded yet. Every time you press **🔄 Sync Live Data from Webull**, a "
-                "timestamped snapshot of your account totals, FX rate, and positions is saved here.")
+                "timestamped snapshot of your account totals and positions (USD) is saved here.")
     else:
         log_df = sync_log.copy()
         ts = pd.to_datetime(log_df["synced_at"], errors="coerce", utc=True)
@@ -357,10 +352,6 @@ with tab_sync:
         log_df["Short Label"] = ts_bkk.dt.strftime("%d %b %H:%M")
         log_df["Cash"] = pd.to_numeric(log_df["cash"], errors="coerce").where(
             log_df["cash_status"] != "unverified")
-        log_df["FX (USD/THB)"] = [
-            f"{float(r):,.2f}" + (" (est.)" if est else "") if pd.notna(r) else "—"
-            for r, est in zip(log_df["fx_rate"], log_df["fx_estimated"])
-        ]
         log_df["Notes"] = [_sync_notes(r) for _, r in log_df.iterrows()]
 
         # Compute change vs the previous successful sync for each SUCCESS row (log_df is newest-first).
@@ -466,7 +457,7 @@ with tab_sync:
                         })
 
         with theme.card("sync-log", "Sync History Log",
-                        "Recorded automatically every time you press Sync (USD base · Bangkok time)"):
+                        "Recorded automatically every time you press Sync (USD · Bangkok time)"):
             display_log = pd.DataFrame({
                 "ID": pd.to_numeric(log_df["id"], errors="coerce").astype("Int64"),
                 "Synced At (Bangkok)": log_df["Synced At (Bangkok)"],
@@ -481,7 +472,6 @@ with tab_sync:
                 "Day PnL": pd.to_numeric(log_df["day_pnl"], errors="coerce"),
                 "Positions": pd.to_numeric(log_df["positions"], errors="coerce").astype("Int64"),
                 "Orders": pd.to_numeric(log_df["orders_count"], errors="coerce").astype("Int64"),
-                "FX (USD/THB)": log_df["FX (USD/THB)"],
                 "Notes": log_df["Notes"],
             })
             st.dataframe(

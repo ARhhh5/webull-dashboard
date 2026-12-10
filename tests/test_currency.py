@@ -34,7 +34,7 @@ def webull_app_case():
 
 class ComputeSnapshotTest(unittest.TestCase):
     def test_webull_app_reference_case(self):
-        df, m = webull_data.compute_snapshot(*webull_app_case(), fx_lookup=lambda: FX)
+        df, m = webull_data.compute_snapshot(*webull_app_case(), fx_lookup=no_fx)
         self.assertEqual(m["positions"], 34)
         self.assertAlmostEqual(m["total_value"], 8049.98, places=2)
         self.assertAlmostEqual(m["market_value"], 8029.51, places=2)
@@ -43,15 +43,15 @@ class ComputeSnapshotTest(unittest.TestCase):
         self.assertAlmostEqual(m["cash"], 20.47, places=2)
         self.assertEqual(m["cash_status"], "USD")
         self.assertEqual((m["base_currency"], m["account_currency"]), ("USD", "THB"))
-        self.assertEqual((m["fx_rate"], m["fx_source"], m["fx_as_of"]), (33.65, "test quote", AS_OF))
-        self.assertAlmostEqual(m["reconciliation_diff_pct"], 0.0, places=6)
+        self.assertEqual((m["fx_rate"], m["fx_source"], m["fx_as_of"]), (None, None, None))
+        self.assertIsNone(m["reconciliation_diff_pct"])
         self.assertEqual(m["warnings"], [])
         # The old bug: THB account totals were shown with a $ sign (~33.6x too large).
         self.assertLess(m["total_value"], float(webull_app_case()[2]["total_market_value"]) / 30)
 
     def test_webull_app_dec_2026_reference_case(self):
         """Webull App 2026-12-09: 34 positions, USD 7,180.23 total (7,101.51 MV + 78.72 cash),
-        Open PnL -6,772.97 (-48.82%), while Webull API reports THB totals @ 33.871."""
+        Open PnL -6,772.97 (-48.82%); Webull positions & cash are USD so no FX lookup runs."""
         dec_fx = fx.FxRate(rate=33.871, source="test quote", as_of=AS_OF)
         rows = [pos(f"S{i:02d}", 1.0, 400.0, 200.0) for i in range(33)] + [pos("LAST", 1.0, 674.48, 501.51)]
         balance = {"total_asset_currency": "THB", "total_market_value": str(7101.51 * dec_fx.rate),
@@ -61,13 +61,15 @@ class ComputeSnapshotTest(unittest.TestCase):
                        {"currency": "USD", "cash_balance": "78.72", "market_value": "7101.51"},
                        {"currency": "THB", "cash_balance": "0.00", "market_value": "0.00"},
                    ]}
-        _, m = webull_data.compute_snapshot(rows, {}, balance, fx_lookup=lambda: dec_fx)
+        _, m = webull_data.compute_snapshot(rows, {}, balance, fx_lookup=no_fx)
         self.assertEqual(m["positions"], 34)
         self.assertAlmostEqual(m["total_value"], 7180.23, places=2)
         self.assertAlmostEqual(m["market_value"], 7101.51, places=2)
         self.assertAlmostEqual(m["cash"], 78.72, places=2)
         self.assertAlmostEqual(m["open_pnl"], -6772.97, places=2)
         self.assertEqual(round(m["open_pnl_pct"], 2), -48.82)
+        self.assertIsNone(m["fx_rate"])
+        self.assertAlmostEqual(m["reconciliation_diff_pct"], 0.0, places=6)
         self.assertEqual(m["warnings"], [])
 
     def test_usd_account_needs_no_fx(self):
@@ -156,8 +158,8 @@ class ComputeSnapshotTest(unittest.TestCase):
 
     def test_reconciliation_warning(self):
         rows, day, balance = webull_app_case()
-        balance = {**balance, "total_market_value": str(9000 * FX.rate)}
-        _, m = webull_data.compute_snapshot(rows, day, balance, fx_lookup=lambda: FX)
+        balance = {**balance, "total_asset_currency": "USD", "total_market_value": "9000"}
+        _, m = webull_data.compute_snapshot(rows, day, balance, fx_lookup=no_fx)
         self.assertLess(m["reconciliation_diff_pct"], -2)
         self.assertTrue(any("differs from Webull" in w for w in m["warnings"]))
 
@@ -208,7 +210,7 @@ class CachedSnapshotTest(unittest.TestCase):
         self.assertFalse(cached["legacy"])
         for key in webull_data.METRIC_KEYS:
             self.assertAlmostEqual(cached["metrics"][key], m[key], msg=key)
-        self.assertEqual(cached["metrics"]["fx_source"], "test quote")
+        self.assertIsNone(cached["metrics"]["fx_source"])
         self.assertEqual(cached["metrics"]["warnings"], [])
         pd.testing.assert_frame_equal(cached["positions"], df, check_dtype=False)
         log = db_manager.get_sync_log()
@@ -250,8 +252,9 @@ class CachedSnapshotTest(unittest.TestCase):
         self.assertEqual(webull.tabs[0].metric[2].value, "-$5,844.96")
         self.assertEqual(webull.tabs[0].metric[3].value, "$20.47")
         audit = " ".join(c.value for c in webull.caption)
-        self.assertIn("Webull account currency **THB**", audit)
-        self.assertIn("test quote", audit)
+        self.assertIn("Currency **USD**", audit)
+        self.assertNotIn("THB", audit)
+        self.assertNotIn("FX:", audit)
 
         usd = self.run_page("../app.py")
         self.assertEqual(usd.metric[1].value, "$8,049.98")

@@ -158,10 +158,9 @@ def check_sync(report, db):
                      result["orders"] is None and len(cache["orders"]) == orders_before, f"{orders_before} orders")
 
         s, log = cache["summary"], db_manager.get_sync_log()
-        report.check("Sync stores currency metadata",
-                     (s["base_currency"], s["account_currency"], s["fx_source"], s["fx_rate"])
-                     == ("USD", "THB", TEST_FX.source, TEST_FX.rate) and s["fx_as_of"] is not None,
-                     {k: s[k] for k in ("base_currency", "account_currency", "fx_rate", "fx_source", "fx_as_of")})
+        report.check("Sync stores USD currency metadata without unnecessary FX lookup",
+                     s["base_currency"] == "USD" and s["fx_rate"] is None and s["fx_source"] is None,
+                     {k: s[k] for k in ("base_currency", "account_currency", "fx_rate", "fx_source")})
         report.check("Sync cash verified in USD", s["cash_status"] == "USD" and abs(s["cash"] - 20.47) < 1e-9,
                      s["cash_detail"])
         report.check("Sync positions/total in USD",
